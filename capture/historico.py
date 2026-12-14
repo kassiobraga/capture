@@ -99,7 +99,8 @@ def rotulo_data(iso_str, hoje=None):
 class Registro:
     """Lista persistente de capturas e preferencias, sem dependencia de GTK."""
 
-    def __init__(self, pasta_dados=None, pasta_cache=None, pasta_config=None, agora=None):
+    def __init__(self, pasta_dados=None, pasta_cache=None, pasta_config=None, agora=None,
+                 sincronizar_inicio=True):
         if pasta_dados is None or pasta_cache is None or pasta_config is None:
             pd, pc, pcfg = pastas_padrao()
             pasta_dados = pasta_dados or pd
@@ -121,7 +122,8 @@ class Registro:
         self.audio_gravacao = bool(prefs.get("audio_gravacao", True))
         bruto = _le_json(self.arq_registro, [])
         self._itens = [x for x in bruto if isinstance(x, dict)] if isinstance(bruto, list) else []
-        self.sincronizar(agora=agora)
+        if sincronizar_inicio:
+            self.sincronizar(agora=agora)
 
     def _salva_prefs(self):
         _grava_json(self.arq_prefs, {
@@ -264,6 +266,12 @@ class Registro:
                     self._apaga_mini(arq)
         self._itens = []
         self._salva_registro()
+
+    def caminho_miniatura_existente(self, item):
+        """Caminho do PNG da miniatura ja existente no cache; None se precisar gerar."""
+        nome = item.get("miniatura") or ("%s.png" % item.get("id", "mini"))
+        destino = os.path.join(self.pasta_mini, nome)
+        return destino if os.path.isfile(destino) else None
 
     def caminho_miniatura(self, item):
         """Caminho do PNG da miniatura; recria no cache se tiver sido apagado."""

@@ -4,22 +4,39 @@ Usa python-xlib quando ele esta disponivel (e o caso do pacote Flatpak, que nao
 tem maim, xprop nem xwininfo). Sem ele, cai nos programas externos.
 """
 import ctypes
-import ctypes.util
+import functools
+import importlib.util
 import re
 import subprocess
 import sys
 import time
 
-try:
-    from Xlib import X, display as xdisplay, xauth
-except ImportError:  # sem python-xlib: so os programas externos
-    X = None
+_XLIB = None  # cache de (X, xdisplay, xauth) ou False se indisponivel
+_TEM_XLIB = None
 
 FAMILIA_QUALQUER = 0xFFFF  # FamilyWild do Xauthority
 
 
+def _importa_xlib():
+    """Carrega python-xlib sob demanda (evita ~30 submódulos no startup)."""
+    global _XLIB, _TEM_XLIB
+    if _XLIB is None:
+        try:
+            from Xlib import X, display as xdisplay, xauth
+            _XLIB = (X, xdisplay, xauth)
+            _TEM_XLIB = True
+        except ImportError:  # sem python-xlib: so os programas externos
+            _XLIB = False
+            _TEM_XLIB = False
+    return _XLIB or None
+
+
 def _abre():
     """Conexao com o display X. Aceita cookies 'FamilyWild', que o python-xlib ignora."""
+    xlib = _importa_xlib()
+    if xlib is None:
+        raise RuntimeError("python-xlib nao esta instalado")
+    _X, xdisplay, xauth = xlib
     try:
         return xdisplay.Display()
     except Exception:
@@ -41,12 +58,15 @@ def _abre():
 
 
 def tem_xlib():
-    return X is not None
+    global _TEM_XLIB
+    if _TEM_XLIB is None:
+        _TEM_XLIB = importlib.util.find_spec("Xlib") is not None
+    return _TEM_XLIB
 
 
 def tem_captura():
     """Ha como fotografar a tela sem o maim (libX11 ou python-xlib)?"""
-    if X is not None:
+    if tem_xlib():
         return True
     try:
         _libx11()
@@ -61,30 +81,33 @@ def rolar_roda(x, y, cliques=1, baixo=True, enviar=None):
     """Envia cliques da roda do mouse na posicao (x, y) via XTest."""
     if cliques < 1:
         raise ValueError("cliques deve ser >= 1")
-    if enviar is None:
-        try:
-            from Xlib.ext import xtest as _xtest
-        except ImportError:
-            raise RuntimeError("python-xlib nao esta instalado")
-
-        def enviar(tipo, btn, ex, ey):
-            d = _abre()
-            try:
-                if tipo == "move":
-                    _xtest.fake_input(d, X.MotionNotify, 0, x=ex, y=ey)
-                elif tipo == "press":
-                    _xtest.fake_input(d, X.ButtonPress, btn, x=ex, y=ey)
-                elif tipo == "release":
-                    _xtest.fake_input(d, X.ButtonRelease, btn, x=ex, y=ey)
-                d.sync()
-            finally:
-                d.close()
-
     B = 5 if baixo else 4
-    enviar("move", 0, x, y)
-    for _ in range(cliques):
-        enviar("press", B, x, y)
-        enviar("release", B, x, y)
+    if enviar is not None:
+        enviar("move", 0, x, y)
+        for _ in range(cliques):
+            enviar("press", B, x, y)
+            enviar("release", B, x, y)
+        return
+
+    xlib = _importa_xlib()
+    if xlib is None:
+        raise RuntimeError("python-xlib nao esta instalado")
+    X = xlib[0]
+    try:
+        from Xlib.ext import xtest as _xtest
+    except ImportError:
+        raise RuntimeError("python-xlib nao esta instalado")
+
+    # Uma unica conexao X11 e um unico sync para todo o passo de rolagem
+    d = _abre()
+    try:
+        _xtest.fake_input(d, X.MotionNotify, 0, x=x, y=y)
+        for _ in range(cliques):
+            _xtest.fake_input(d, X.ButtonPress, B, x=x, y=y)
+            _xtest.fake_input(d, X.ButtonRelease, B, x=x, y=y)
+        d.sync()
+    finally:
+        d.close()
 
 
 # ---------------------------------------------------------------- foto da tela
@@ -104,9 +127,14 @@ _TRATA_ERRO = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(
     lambda _d, _e: _erro_x.append(1) or 0)  # sem isto, um erro do X encerraria o processo
 
 
+@functools.lru_cache(maxsize=1)
 def _libx11():
-    nome = ctypes.util.find_library("X11") or "libX11.so.6"
-    x = ctypes.CDLL(nome)
+    try:
+        x = ctypes.CDLL("libX11.so.6")
+    except OSError:
+        from ctypes import util as _cutil
+        nome = _cutil.find_library("X11") or "libX11.so.6"
+        x = ctypes.CDLL(nome)
     x.XOpenDisplay.restype = ctypes.c_void_p
     x.XOpenDisplay.argtypes = [ctypes.c_char_p]
     for f in ("XDefaultScreen", "XCloseDisplay", "XSync", "XFlush", "XGrabServer", "XUngrabServer"):
@@ -201,7 +229,6 @@ def _foto_libx11():
             try:
                 x.XSync(d, 0)
                 im = x.XGetImage(d, raiz, 0, 0, w, h, ctypes.c_ulong(-1).value, 2)  # ZPixmap
-                x.XSync(d, 0)
             finally:
                 x.XUngrabServer(d)
                 x.XFlush(d)
@@ -223,10 +250,39 @@ def _foto_libx11():
         x.XCloseDisplay(d)
 
 
+def tamanho_da_tela():
+    """Devolve (largura, altura) da tela X11 sem fotografar a tela, ou None se indisponivel."""
+    try:
+        x = _libx11()
+        d = x.XOpenDisplay(None)
+        if d:
+            try:
+                tela = x.XDefaultScreen(d)
+                return int(x.XDisplayWidth(d, tela)), int(x.XDisplayHeight(d, tela))
+            finally:
+                x.XCloseDisplay(d)
+    except Exception:
+        pass
+    xlib = _importa_xlib()
+    if xlib is not None:
+        try:
+            d = _abre()
+            try:
+                geo = d.screen().root.get_geometry()
+                return int(geo.width), int(geo.height)
+            finally:
+                d.close()
+        except Exception:
+            pass
+    return None
+
+
 def _foto_xlib():
     """Mesma coisa pelo python-xlib: mais lento em telas grandes, usado se a libX11 falhar."""
-    if X is None:
+    xlib = _importa_xlib()
+    if xlib is None:
         raise RuntimeError("python-xlib nao esta instalado")
+    X = xlib[0]
     d = _abre()
     try:
         raiz = d.screen().root
@@ -256,7 +312,7 @@ def foto_da_tela():
     try:
         return _foto_libx11()
     except Exception as e:
-        if X is None:
+        if not tem_xlib():
             raise
         print("libX11 nao capturou a tela (%s); usando python-xlib" % e, file=sys.stderr)
         return _foto_xlib()
@@ -285,7 +341,7 @@ def listar_janelas(executa=None):
     Sem `executa`, usa python-xlib se houver. `executa(args)` devolve a saida de
     texto de xprop/xwininfo; e o caminho sem python-xlib, trocavel nos testes.
     """
-    if executa is None and X is not None:
+    if executa is None and tem_xlib():
         try:
             return _listar_xlib()
         except Exception:
@@ -294,33 +350,43 @@ def listar_janelas(executa=None):
 
 
 def _listar_xlib():
+    xlib = _importa_xlib()
+    if xlib is None:
+        return []
+    X = xlib[0]
     d = _abre()
     try:
         raiz = d.screen().root
-        atomo = d.intern_atom
+        # Resolve todos os atomos uma unica vez fora do loop (evita ~6 roundtrips por janela)
+        a_lista = d.intern_atom("_NET_CLIENT_LIST_STACKING")
+        a_atual = d.intern_atom("_NET_CURRENT_DESKTOP")
+        a_estado = d.intern_atom("_NET_WM_STATE")
+        a_escondida = d.intern_atom("_NET_WM_STATE_HIDDEN")
+        a_mesa = d.intern_atom("_NET_WM_DESKTOP")
+        a_gtk = d.intern_atom("_GTK_FRAME_EXTENTS")
+        a_net = d.intern_atom("_NET_FRAME_EXTENTS")
 
-        def prop(jan, nome):
-            p = jan.get_full_property(atomo(nome), X.AnyPropertyType)
+        def prop(jan, atomo):
+            p = jan.get_full_property(atomo, X.AnyPropertyType)
             return list(p.value) if p is not None else None
 
-        ids = prop(raiz, "_NET_CLIENT_LIST_STACKING") or []
-        atual = (prop(raiz, "_NET_CURRENT_DESKTOP") or [None])[0]
-        escondida = atomo("_NET_WM_STATE_HIDDEN")
+        ids = prop(raiz, a_lista) or []
+        atual = (prop(raiz, a_atual) or [None])[0]
         res = []
         for wid in ids:
             try:
                 jan = d.create_resource_object("window", wid)
                 if jan.get_attributes().map_state != X.IsViewable:
                     continue
-                if escondida in (prop(jan, "_NET_WM_STATE") or []):
+                if a_escondida in (prop(jan, a_estado) or []):
                     continue
-                mesa = prop(jan, "_NET_WM_DESKTOP")
+                mesa = prop(jan, a_mesa)
                 if mesa and atual is not None and mesa[0] not in (atual, 0xFFFFFFFF):
                     continue
                 geo = jan.get_geometry()
                 pos = raiz.translate_coords(jan, 0, 0)
-                gtk = prop(jan, "_GTK_FRAME_EXTENTS")
-                net = prop(jan, "_NET_FRAME_EXTENTS")
+                gtk = prop(jan, a_gtk)
+                net = prop(jan, a_net)
             except Exception:  # a janela pode sumir no meio da consulta
                 continue
             x, y, w, h = _ajusta(pos.x, pos.y, geo.width, geo.height,
@@ -411,8 +477,9 @@ class CapturadorRegiao:
             if self._d_lib and self._lib:
                 self._lib.XCloseDisplay(self._d_lib)
                 self._d_lib = None
-            if X is None:
+            if not tem_xlib():
                 raise
+        self._x_const = _importa_xlib()[0]
         d = _abre()
         raiz = d.screen().root
         geo = raiz.get_geometry()
@@ -448,7 +515,7 @@ class CapturadorRegiao:
                 return b"".join(bruto[i * passo:i * passo + linha] for i in range(h))
             finally:
                 ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)(im.contents.f[1])(im)
-        dados = self._raiz_xlib.get_image(self.x, self.y, w, h, X.ZPixmap, 0xFFFFFFFF).data
+        dados = self._raiz_xlib.get_image(self.x, self.y, w, h, self._x_const.ZPixmap, 0xFFFFFFFF).data
         return dados if isinstance(dados, bytes) else bytes(dados)
 
     def para_superficie(self, dados):
@@ -472,7 +539,9 @@ def posicionar_janela_x11(xid, x, y, acima=True):
     if not xid:
         return False
     px, py = int(round(x)), int(round(y))
-    if X is not None:
+    xlib = _importa_xlib()
+    if xlib is not None:
+        X = xlib[0]
         try:
             from Xlib.protocol import event
             d = _abre()

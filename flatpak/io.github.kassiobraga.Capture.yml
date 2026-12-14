@@ -46,12 +46,20 @@ modules:
       - install -d ${FLATPAK_DEST}/share/capture
       - cp -R capture ${FLATPAK_DEST}/share/capture/capture
       - find ${FLATPAK_DEST}/share/capture -name __pycache__ -type d -prune -exec rm -rf {} +
-      - printf '#!/bin/sh\nPYTHONPATH="%s${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m capture "$@"\n'
+      - python3 -m compileall -q --invalidation-mode=checked-hash ${FLATPAK_DEST}/share/capture/capture
+      - printf '#!/bin/sh\nPYTHONPATH="%s${PYTHONPATH:+:$PYTHONPATH}" exec python3 -sP -m capture "$@"\n'
         "${FLATPAK_DEST}/share/capture" > capture.sh
       - install -Dm755 capture.sh ${FLATPAK_DEST}/bin/capture
       - sed -e '/^# capture-install-marker/d' -e 's|@BIN@|capture|g' data/capture.desktop > ${FLATPAK_ID}.desktop
       - install -Dm644 ${FLATPAK_ID}.desktop ${FLATPAK_DEST}/share/applications/${FLATPAK_ID}.desktop
       - install -Dm644 data/capture.svg ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/${FLATPAK_ID}.svg
+      - |
+        if command -v rsvg-convert >/dev/null 2>&1; then
+          for t in 48 64 128 256; do
+            install -d ${FLATPAK_DEST}/share/icons/hicolor/${t}x${t}/apps
+            rsvg-convert -w "$t" -h "$t" data/capture.svg -o ${FLATPAK_DEST}/share/icons/hicolor/${t}x${t}/apps/${FLATPAK_ID}.png
+          done
+        fi
       - install -Dm644 data/${FLATPAK_ID}.metainfo.xml ${FLATPAK_DEST}/share/metainfo/${FLATPAK_ID}.metainfo.xml
     sources:
       - type: dir

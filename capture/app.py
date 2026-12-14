@@ -14,7 +14,6 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Gdk", "4.0")
-gi.require_version("PangoCairo", "1.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 from . import (APP_ID, ATRASOS, AUTOR, CORES, ICONE, MODOS, NOME, PRGNAME,
@@ -172,6 +171,12 @@ def nome_de_tema_escuro(nome):
     return "dark" in (nome or "").lower()
 
 
+def _extrai_tema_portal(r):
+    while isinstance(r, (tuple, list)) and r:
+        r = r[0]
+    return nome_de_tema_escuro(r) if isinstance(r, str) and r else None
+
+
 def tema_escuro_do_portal():
     """True/False conforme o tema GTK informado pelo portal de configuracoes; None se indisponivel.
 
@@ -180,17 +185,46 @@ def tema_escuro_do_portal():
     iniciar, entao o valor e lido direto do portal.
     """
     try:
+        flags = (Gio.DBusProxyFlags.DO_NOT_AUTO_START
+                 | Gio.DBusProxyFlags.DO_NOT_LOAD_PROPERTIES
+                 | Gio.DBusProxyFlags.DO_NOT_CONNECT_SIGNALS)
         proxy = Gio.DBusProxy.new_for_bus_sync(
-            Gio.BusType.SESSION, Gio.DBusProxyFlags.DO_NOT_AUTO_START, None,
+            Gio.BusType.SESSION, flags, None,
             "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
             "org.freedesktop.portal.Settings", None)
         r = proxy.call_sync("Read", GLib.Variant("(ss)", ("org.gnome.desktop.interface", "gtk-theme")),
-                            Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
-        while isinstance(r, (tuple, list)) and r:
-            r = r[0]
-        return nome_de_tema_escuro(r) if isinstance(r, str) and r else None
+                            Gio.DBusCallFlags.NONE, 400, None).unpack()[0]
+        return _extrai_tema_portal(r)
     except Exception:
         return None
+
+
+def tema_escuro_do_portal_async(pronto):
+    """Consulta o tema GTK no portal sem bloquear a abertura da janela."""
+    def ao_ler(conn, res):
+        try:
+            r = conn.call_finish(res).unpack()[0]
+            val = _extrai_tema_portal(r)
+            if val is not None:
+                pronto(val)
+        except Exception:
+            pass
+
+    def ao_conectar(_src, res):
+        try:
+            conn = Gio.bus_get_finish(res)
+            conn.call(
+                "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.Settings", "Read",
+                GLib.Variant("(ss)", ("org.gnome.desktop.interface", "gtk-theme")),
+                None, Gio.DBusCallFlags.NO_AUTO_START, 1500, None, ao_ler)
+        except Exception:
+            pass
+
+    try:
+        Gio.bus_get(Gio.BusType.SESSION, None, ao_conectar)
+    except Exception:
+        pass
 
 
 def decodifica_caminho(v):
@@ -401,8 +435,10 @@ class Janela(Adw.ApplicationWindow):
         # editor sem imagem, fora da tela, usado enquanto nao ha nenhuma aba
         self._sem_aba = Editor(self._mudou, self.cores, self.esp)
         self.editor = self._sem_aba
-        self.hist = Registro()
+        self.hist = Registro(sincronizar_inicio=False)
         self.itens_hist = []
+        self._cache_miniaturas = {}
+        self._hist_sujo = True
         self._sinc_hist = False
         self._sinc_anon = False
 
@@ -700,7 +736,6 @@ class Janela(Adw.ApplicationWindow):
         tv.set_content(self.divisao)
         self.set_content(tv)
         self.ferrs["caneta"].set_active(True)
-        self._atualiza_historico()
 
         tec = Gtk.EventControllerKey()
         tec.connect("key-pressed", self._tecla)
@@ -1217,23 +1252,80 @@ class Janela(Adw.ApplicationWindow):
         self.b_salvar.set_sensitive(True)
         self._dimensiona(img.get_width(), img.get_height(), so_crescer=not primeira)
         self.salvo_em = None
-        partes = []
         if novo:
-            if self.copiar(quieto=True):
-                partes.append("Copiado para a área de transferência")
-            if self.hist.anonimo:
-                ed.alterado = False
-                partes.append("Modo anônimo (não salvo)")
-            else:
-                self.salvo_em = self._salva_auto()
-                if self.salvo_em:
-                    ed.alterado = False
-                    self.hist.adicionar(self.salvo_em, img)
-                    self._atualiza_historico()
-                    partes.append("Salvo em " + pasta_para_exibir(self.salvo_em))
-        self._status(*partes)
+            ed.alterado = False
+        self._status()
         self.present()
         teste.grava_geometria(self)
+        if novo:
+            self._pos_captura_async(ed, img)
+
+    def _pos_captura_async(self, ed, img):
+        """Comprime o PNG uma unica vez e executa clipboard, gravacao e historico fora da UI."""
+        anonimo = self.hist.anonimo
+
+        def concluir(partes, arq, fallback_gdk_png):
+            if fallback_gdk_png is not None:
+                try:
+                    prov = Gdk.ContentProvider.new_for_bytes("image/png", GLib.Bytes.new(fallback_gdk_png))
+                    self.get_clipboard().set_content(prov)
+                    partes.insert(0, "Copiado para a área de transferência")
+                except Exception as e:
+                    print("falha ao copiar:", e, file=sys.stderr)
+            if arq:
+                self.salvo_em = arq
+                self._atualiza_historico()
+            self._status(*partes)
+            return False
+
+        def worker():
+            partes = []
+            arq = None
+            fallback_gdk_png = None
+            try:
+                buf = io.BytesIO()
+                img.write_to_png(buf)
+                dados = buf.getvalue()
+            except Exception as e:
+                print("falha ao codificar PNG:", e, file=sys.stderr)
+                GLib.idle_add(concluir, partes, None, None)
+                return
+
+            # 1. Area de transferencia (fora da main thread quando usa xclip ou capture.area)
+            xclip = self._caminho_xclip()
+            try:
+                if xclip is None and x11.tem_xlib() and area.copiar(dados):
+                    partes.append("Copiado para a área de transferência")
+                elif xclip:
+                    p = subprocess.Popen([xclip, "-selection", "clipboard", "-t", "image/png", "-i"],
+                                         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL)
+                    p.stdin.write(dados)
+                    p.stdin.close()
+                    if p.wait(timeout=5) == 0:
+                        partes.append("Copiado para a área de transferência")
+                else:
+                    fallback_gdk_png = dados
+            except Exception as e:
+                print("falha ao copiar:", e, file=sys.stderr)
+
+            # 2. Salvamento automatico + historico (reutiliza os mesmos bytes PNG!)
+            if anonimo:
+                partes.append("Modo anônimo (não salvo)")
+            else:
+                try:
+                    arq = nome_captura(pasta_capturas())
+                    with open(arq, "wb") as f:
+                        f.write(dados)
+                    self.hist.adicionar(arq, img)
+                    partes.append("Salvo em " + pasta_para_exibir(arq))
+                except Exception as e:
+                    print("falha ao salvar:", e, file=sys.stderr)
+                    arq = None
+
+            GLib.idle_add(concluir, partes, arq, fallback_gdk_png)
+
+        threading.Thread(target=worker, daemon=True, name="capture-pos").start()
 
     # ---- historico e modo anonimo
     def _monta_painel_historico(self):
@@ -1309,7 +1401,7 @@ class Janela(Adw.ApplicationWindow):
             return
         ativo = b.get_active()
         if ativo:
-            self._atualiza_historico()
+            self._atualiza_historico(forcar=True)
         self._sinc_hist = True
         self.divisao.set_show_sidebar(ativo)
         self._sinc_hist = False
@@ -1319,7 +1411,7 @@ class Janela(Adw.ApplicationWindow):
             return
         aberto = self.divisao.get_show_sidebar()
         if aberto:
-            self._atualiza_historico()
+            self._atualiza_historico(forcar=True)
         self._sinc_hist = True
         self.b_historico.set_active(aberto)
         self._sinc_hist = False
@@ -1329,7 +1421,7 @@ class Janela(Adw.ApplicationWindow):
             atuais = [w["item"]["id"] for w in self.itens_hist]
             novos = [it["id"] for it in self.hist.listar()]
             if atuais != novos:
-                self._atualiza_historico()
+                self._atualiza_historico(forcar=True)
 
     def _anonimo_trocado(self, b):
         if self._sinc_anon:
@@ -1345,14 +1437,19 @@ class Janela(Adw.ApplicationWindow):
         self.lb_retencao.set_label(dict(RETENCOES)[cod])
         b.set_active(True)
         self.mb_retencao.popdown()
-        self._atualiza_historico()
+        self._atualiza_historico(forcar=True)
 
     def _limpar_historico(self):
         self.hist.limpar()
-        self._atualiza_historico()
+        self._cache_miniaturas.clear()
+        self._atualiza_historico(forcar=True)
         self._status("Lista do histórico limpa  ·  Os arquivos salvos foram mantidos")
 
-    def _atualiza_historico(self):
+    def _atualiza_historico(self, forcar=False):
+        if not forcar and not self.divisao.get_show_sidebar():
+            self._hist_sujo = True
+            return
+        self._hist_sujo = False
         filho = self.lista_hist.get_first_child()
         while filho is not None:
             prox = filho.get_next_sibling()
@@ -1364,16 +1461,55 @@ class Janela(Adw.ApplicationWindow):
         if not itens:
             self.pilha_hist.set_visible_child_name("vazio")
             return
+        vivos = set()
         for it in itens:
             info = self._cria_item_historico(it)
             self.itens_hist.append(info)
             self.lista_hist.append(info["caixa"])
+            if info.get("mini"):
+                vivos.add(info["mini"])
+        if len(self._cache_miniaturas) > len(vivos) + 32:
+            self._cache_miniaturas = {k: v for k, v in self._cache_miniaturas.items() if k in vivos}
         self.pilha_hist.set_visible_child_name("lista")
 
     @staticmethod
     def _eh_gravacao(it):
         tipo = (it.get("tipo") or os.path.splitext(it.get("caminho", ""))[1].lstrip(".")).lower()
         return tipo in ("mp4", "gif"), (tipo or "png")
+
+    def _aplica_miniatura(self, quadro, caminho):
+        tex = self._cache_miniaturas.get(caminho)
+        if tex is None:
+            try:
+                tex = Gdk.Texture.new_from_filename(caminho)
+                self._cache_miniaturas[caminho] = tex
+            except Exception:
+                return False
+        filho = quadro.get_first_child()
+        while filho is not None:
+            prox = filho.get_next_sibling()
+            quadro.remove(filho)
+            filho = prox
+        pic = Gtk.Picture.new_for_paintable(tex)
+        pic.set_content_fit(Gtk.ContentFit.COVER)
+        pic.set_can_shrink(True)
+        pic.set_hexpand(True)
+        pic.set_vexpand(True)
+        quadro.append(pic)
+        return True
+
+    def _gera_miniatura_async(self, item, quadro):
+        def worker():
+            mini = self.hist.caminho_miniatura(item)
+            if mini:
+                GLib.idle_add(self._aplica_miniatura_se_vivo, quadro, mini)
+
+        threading.Thread(target=worker, daemon=True, name="capture-mini").start()
+
+    def _aplica_miniatura_se_vivo(self, quadro, caminho):
+        if quadro.get_parent() is not None:
+            self._aplica_miniatura(quadro, caminho)
+        return False
 
     def _cria_item_historico(self, it):
         eh_grav, tipo = self._eh_gravacao(it)
@@ -1393,19 +1529,11 @@ class Janela(Adw.ApplicationWindow):
         quadro.set_overflow(Gtk.Overflow.HIDDEN)
         quadro.set_size_request(72, 48)
         ic_padrao = "video" if eh_grav else "imagem"
-        mini = self.hist.caminho_miniatura(it)
-        if mini:
-            try:
-                pic = Gtk.Picture.new_for_paintable(Gdk.Texture.new_from_filename(mini))
-                pic.set_content_fit(Gtk.ContentFit.COVER)
-                pic.set_can_shrink(True)
-                pic.set_hexpand(True)
-                pic.set_vexpand(True)
-                quadro.append(pic)
-            except Exception:
-                quadro.append(Icone(ic_padrao, 20))
-        else:
+        mini = self.hist.caminho_miniatura_existente(it)
+        if not (mini and self._aplica_miniatura(quadro, mini)):
             quadro.append(Icone(ic_padrao, 20))
+            if not mini:
+                self._gera_miniatura_async(it, quadro)
         linha.append(quadro)
 
         textos = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2,
@@ -1448,7 +1576,7 @@ class Janela(Adw.ApplicationWindow):
             acoes.append(wdg)
         cartao.append(acoes)
         return {"item": it, "caixa": cartao, "abrir": b_abrir, "copiar": b_copiar,
-                "pasta": b_pasta, "remover": b_rem}
+                "pasta": b_pasta, "remover": b_rem, "mini": mini}
 
     def _confere_item_hist(self, it):
         if os.path.isfile(it["caminho"]):
@@ -1566,6 +1694,7 @@ class Janela(Adw.ApplicationWindow):
         ed = pag.get_child()
         if not ed.alterado:
             view.close_page_finish(pag, True)
+            ed.liberar()
             return True
         dlg = Adw.MessageDialog(transient_for=self, heading="Fechar sem salvar?",
                                 body="As alterações em “%s” ainda não foram salvas." % ed.titulo)
@@ -1579,7 +1708,10 @@ class Janela(Adw.ApplicationWindow):
         def resposta(_d, r):
             if not respondeu:  # uma resposta por pedido de fechamento
                 respondeu.append(r)
-                view.close_page_finish(pag, r == "fechar")
+                fechar = r == "fechar"
+                view.close_page_finish(pag, fechar)
+                if fechar:
+                    ed.liberar()
 
         dlg.connect("response", resposta)
         dlg.present()
@@ -1608,6 +1740,11 @@ class Janela(Adw.ApplicationWindow):
             self._titulo_aba(self.editor)
         self._status()
 
+    def _caminho_xclip(self):
+        if not hasattr(self, "_xclip_cache"):
+            self._xclip_cache = shutil.which("xclip")
+        return self._xclip_cache
+
     def _salva_auto(self):
         try:
             arq = nome_captura(pasta_capturas())
@@ -1620,11 +1757,12 @@ class Janela(Adw.ApplicationWindow):
     def _copia_png_bytes(self, dados, quieto=False):
         ok = False
         try:
-            if shutil.which("xclip") is None and x11.tem_xlib() and area.copiar(dados):
+            xclip = self._caminho_xclip()
+            if xclip is None and x11.tem_xlib() and area.copiar(dados):
                 ok = True  # sem xclip (Flatpak): processo proprio serve a selecao
-            elif shutil.which("xclip"):
+            elif xclip:
                 # xclip fica em segundo plano servindo a selecao; nao esperamos por ele
-                p = subprocess.Popen(["xclip", "-selection", "clipboard", "-t", "image/png", "-i"],
+                p = subprocess.Popen([xclip, "-selection", "clipboard", "-t", "image/png", "-i"],
                                      stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL)
                 p.stdin.write(dados)
@@ -1711,12 +1849,13 @@ class Janela(Adw.ApplicationWindow):
         n = self.abas.get_n_pages()
         if not n:
             return
-        imagens = [self.abas.get_nth_page(i).get_child().exportar() for i in range(n)]
+        editores = [self.abas.get_nth_page(i).get_child() for i in range(n)]
 
         def grava(arq):
             try:
+                imagens = [ed.exportar() for ed in editores if ed.base is not None]
                 exportar.pdf(imagens, arq)
-                self._status("PDF com %d páginas salvo em %s" % (n, pasta_para_exibir(arq)))
+                self._status("PDF com %d páginas salvo em %s" % (len(imagens), pasta_para_exibir(arq)))
             except Exception as e:
                 self._status("Não foi possível salvar o PDF: %s" % e)
 
@@ -1834,6 +1973,19 @@ class App(Adw.Application):
         self.add_main_option("abrir", ord("a"), GLib.OptionFlags.NONE, GLib.OptionArg.FILENAME,
                              "Abre um PNG no editor", "ARQUIVO")
 
+    def _aplicar_tema(self, escuro, forcar=True):
+        if getattr(self, "_tema_escuro_atual", None) == escuro and getattr(self, "_css_tema", None) is not None:
+            return
+        self._tema_escuro_atual = escuro
+        if forcar:
+            Adw.StyleManager.get_default().set_color_scheme(
+                Adw.ColorScheme.FORCE_DARK if escuro else Adw.ColorScheme.FORCE_LIGHT)
+        if getattr(self, "_css_tema", None) is None:
+            self._css_tema = Gtk.CssProvider()
+            Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self._css_tema,
+                                                      Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self._css_tema.load_from_string(tokens_css(ESCURO if escuro else CLARO) + CSS_BASE)
+
     def do_startup(self):
         Adw.Application.do_startup(self)
         escolha = os.environ.get("CAPTURE_TEMA", "").strip().lower()
@@ -1843,17 +1995,11 @@ class App(Adw.Application):
             escuro = False
         else:  # sistema
             escuro = tema_escuro()
-        if escuro is None:  # sem o esquema do Cinnamon (ex.: Flatpak): usa o tema GTK do portal
-            escuro = tema_escuro_do_portal()
-        if escuro is None:  # nem isso: segue o padrao do sistema
-            escuro = Adw.StyleManager.get_default().get_dark()
+        if escuro is None:  # sem o esquema do Cinnamon (ex.: Flatpak): abre imediato e ajusta pelo portal
+            self._aplicar_tema(Adw.StyleManager.get_default().get_dark(), forcar=False)
+            tema_escuro_do_portal_async(lambda v: self._aplicar_tema(v, forcar=True))
         else:
-            Adw.StyleManager.get_default().set_color_scheme(
-                Adw.ColorScheme.FORCE_DARK if escuro else Adw.ColorScheme.FORCE_LIGHT)
-        css = Gtk.CssProvider()
-        css.load_from_string(tokens_css(ESCURO if escuro else CLARO) + CSS_BASE)
-        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
-                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            self._aplicar_tema(escuro, forcar=True)
         Gtk.Window.set_default_icon_name(ICONE)
 
     def do_activate(self):
