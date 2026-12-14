@@ -1,4 +1,5 @@
 """Editor de marcacao: itens desenhaveis, desfazer/refazer, corte e exportacao."""
+import functools
 import math
 
 import cairo
@@ -17,11 +18,19 @@ from .overlay import interseccao, recortar
 
 RESERVA_DOCK = 92   # px livres embaixo para o dock flutuante
 RAIO_IMAGEM = 6
+MAX_DESFAZER = 30
+
+_CR_TESTE = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
+
+
+@functools.lru_cache(maxsize=32)
+def _fonte_texto(tam):
+    return Pango.FontDescription("Sans Bold %dpx" % tam)
 
 
 def _layout_texto(cr, it):
     lay = PangoCairo.create_layout(cr)
-    lay.set_font_description(Pango.FontDescription("Sans Bold %dpx" % it["tam"]))
+    lay.set_font_description(_fonte_texto(it["tam"]))
     lay.set_text(it["txt"])
     return lay
 
@@ -153,16 +162,22 @@ def item_vazio(it):
 
 def acerta_item(it, p, tol=6):
     """O ponto p (coordenadas da imagem) cai sobre o desenho do item, com folga `tol`?"""
-    cr = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
-    if it["t"] == "pixelar":
+    t = it["t"]
+    if t == "pixelar":
         x0, y0, x1, y1 = caixa_item(it)
         return x0 - tol <= p[0] <= x1 + tol and y0 - tol <= p[1] <= y1 + tol
-    if it["t"] == "texto":
-        lay = _layout_texto(cr, it)
+    if t == "texto":
+        lay = _layout_texto(_CR_TESTE, it)
         ink = lay.get_pixel_extents()[0]
         x0, y0 = it["a"][0] + ink.x, it["a"][1] + ink.y
         return x0 - tol <= p[0] <= x0 + ink.width + tol and y0 - tol <= p[1] <= y0 + ink.height + tol
-    cr.set_line_cap(cairo.LINE_CAP_SQUARE if it["t"] == "marca" else cairo.LINE_CAP_ROUND)
+    x0, y0, x1, y1 = caixa_item(it)
+    margem = tol + it["esp"] / 2 + (max(10, it["esp"] * 4) if t == "f_seta" else 0)
+    if not (x0 - margem <= p[0] <= x1 + margem and y0 - margem <= p[1] <= y1 + margem):
+        return False
+    cr = _CR_TESTE
+    cr.new_path()
+    cr.set_line_cap(cairo.LINE_CAP_SQUARE if t == "marca" else cairo.LINE_CAP_ROUND)
     cr.set_line_join(cairo.LINE_JOIN_ROUND)
     cr.set_line_width(it["esp"] + 2 * tol)
     if not _caminho(cr, it):
@@ -217,6 +232,10 @@ class Modelo:
         self.itens, self.desf, self.refz = [], [], []
         self._apagou = False
         self.alterado = False  # ha mudancas desde a ultima vez que foi salvo
+        self._versao_cache = 0
+
+    def _invalida_cache(self):
+        self._versao_cache += 1
 
     def redesenha(self):
         pass
@@ -224,10 +243,13 @@ class Modelo:
     def definir_imagem(self, img):
         self.base, self.itens, self.desf, self.refz = img, [], [], []
         self.alterado = False
+        self._invalida_cache()
         self.redesenha()
 
     def _guarda(self):
         self.desf.append((self.base, list(self.itens)))
+        if len(self.desf) > MAX_DESFAZER:
+            del self.desf[:len(self.desf) - MAX_DESFAZER]
         self.refz = []
         self.alterado = True
 
@@ -236,6 +258,7 @@ class Modelo:
             self.refz.append((self.base, list(self.itens)))
             self.base, self.itens = self.desf.pop()
             self.alterado = True
+            self._invalida_cache()
             self.redesenha()
             self.mudou()
 
@@ -244,12 +267,26 @@ class Modelo:
             self.desf.append((self.base, list(self.itens)))
             self.base, self.itens = self.refz.pop()
             self.alterado = True
+            self._invalida_cache()
             self.redesenha()
             self.mudou()
 
     def exportar(self):
+        if not self.itens:
+            return self.base
         out = cairo.ImageSurface(cairo.FORMAT_ARGB32, self.base.get_width(), self.base.get_height())
         cr = cairo.Context(out)
+        cr.set_source_surface(self.base, 0, 0)
+        cr.paint()
+        for it in self.itens:
+            desenha_item(cr, it)
+        return out
+
+    def _exporta_regiao(self, x, y, w, h):
+        """Renderiza apenas o recorte (x, y, w, h) da base + itens (evita alocar a imagem inteira)."""
+        out = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+        cr = cairo.Context(out)
+        cr.translate(-x, -y)
         cr.set_source_surface(self.base, 0, 0)
         cr.paint()
         for it in self.itens:
@@ -262,6 +299,7 @@ class Modelo:
             return False
         self._guarda()
         self.itens.append(it)
+        self._invalida_cache()
         return True
 
     def corta(self, x0, y0, x1, y1):
@@ -275,9 +313,13 @@ class Modelo:
                             base.get_width(), base.get_height())
         if caixa is None or caixa[2] <= 8 or caixa[3] <= 8:
             return False
-        nova = recortar(self.exportar(), *caixa)
+        if self.itens:
+            nova = self._exporta_regiao(*caixa)
+        else:
+            nova = recortar(base, *caixa)
         self._guarda()
         self.base, self.itens = nova, []
+        self._invalida_cache()
         return True
 
     def pixela(self, x0, y0, x1, y1):
@@ -292,7 +334,13 @@ class Modelo:
             return False
         x, y, w, h = caixa
         self._guarda()
-        self.itens.append({"t": "pixelar", "pos": (x, y), "patch": pixelar(self.exportar(), x, y, w, h)})
+        if self.itens:
+            reg = self._exporta_regiao(x, y, w, h)
+            patch = pixelar(reg, 0, 0, w, h)
+        else:
+            patch = pixelar(base, x, y, w, h)
+        self.itens.append({"t": "pixelar", "pos": (x, y), "patch": patch})
+        self._invalida_cache()
         self.redesenha()
         return True
 
@@ -301,6 +349,7 @@ class Modelo:
         nova = girar(self.exportar(), sentido)
         self._guarda()
         self.base, self.itens = nova, []
+        self._invalida_cache()
         self.redesenha()
         self.mudou()
 
@@ -312,6 +361,7 @@ class Modelo:
         nova = redimensionar(self.exportar(), w, h)
         self._guarda()
         self.base, self.itens = nova, []
+        self._invalida_cache()
         self.redesenha()
         self.mudou()
         return True
@@ -333,6 +383,7 @@ class Modelo:
                 if guarda:
                     self._guarda()
                 self.itens.remove(it)
+                self._invalida_cache()
                 self.redesenha()
                 self.mudou()
                 return True
@@ -358,6 +409,8 @@ class Editor(Modelo, Gtk.DrawingArea):
         self.atual = None
         self._p0 = (0, 0)
         self.zoom, self.ox, self.oy = 1, 0, 0
+        self._cache_sup = None
+        self._cache_chave = None
         self.set_draw_func(self._desenha)
         arr = Gtk.GestureDrag()
         arr.connect("drag-begin", self._ini)
@@ -365,11 +418,23 @@ class Editor(Modelo, Gtk.DrawingArea):
         arr.connect("drag-end", self._fim)
         self.add_controller(arr)
 
+    def liberar(self):
+        """Libera imediatamente superficies em RAM ao fechar a aba."""
+        self.base = None
+        self.itens = []
+        self.desf = []
+        self.refz = []
+        self.atual = None
+        self._cache_sup = None
+        self._cache_chave = None
+
     def redesenha(self):
         self.queue_draw()
 
     def definir_imagem(self, img):
         self.atual = None
+        self._cache_sup = None
+        self._cache_chave = None
         super().definir_imagem(img)
 
     # estado
@@ -379,12 +444,12 @@ class Editor(Modelo, Gtk.DrawingArea):
     def cor(self):
         return self.cores.get(self.grupo(), CORES[1])
 
-    # desenho
-    def _desenha(self, _a, cr, w, h):
-        if not self.base:
-            return
-        iw, ih = self.base.get_width(), self.base.get_height()
-        self.zoom, self.ox, self.oy = vista(w, h, iw, ih, reserva=RESERVA_DOCK)
+    def _garante_cache(self, w, h, iw, ih):
+        chave = (w, h, id(self.base), self._versao_cache)
+        if self._cache_sup is not None and self._cache_chave == chave:
+            return self._cache_sup
+        sup = cairo.ImageSurface(cairo.FORMAT_ARGB32, max(1, w), max(1, h))
+        cr = cairo.Context(sup)
         cr.translate(self.ox, self.oy)
         cr.scale(self.zoom, self.zoom)
         raio = raio_cantos(iw, ih, self.zoom)
@@ -399,11 +464,28 @@ class Editor(Modelo, Gtk.DrawingArea):
         cr.set_source_surface(self.base, 0, 0)
         cr.paint()
         cr.restore()
-        cr.rectangle(0, 0, iw, ih)     # marcacoes e previa do corte vao ate o canto
+        cr.rectangle(0, 0, iw, ih)     # marcacoes vao ate o canto
         cr.clip()
         for it in self.itens:
             desenha_item(cr, it)
+        self._cache_sup = sup
+        self._cache_chave = chave
+        return sup
+
+    # desenho
+    def _desenha(self, _a, cr, w, h):
+        if not self.base:
+            return
+        iw, ih = self.base.get_width(), self.base.get_height()
+        self.zoom, self.ox, self.oy = vista(w, h, iw, ih, reserva=RESERVA_DOCK)
+        cache = self._garante_cache(w, h, iw, ih)
+        cr.set_source_surface(cache, 0, 0)
+        cr.paint()
         if self.atual:
+            cr.translate(self.ox, self.oy)
+            cr.scale(self.zoom, self.zoom)
+            cr.rectangle(0, 0, iw, ih)     # previa do corte e traco atual vao ate o canto
+            cr.clip()
             if self.atual["t"] in ("area_cortar", "area_pixelar"):
                 (x0, y0), (x1, y1) = self.atual["a"], self.atual["b"]
                 if self.atual["t"] == "area_cortar":  # escurece o que vai sair
@@ -451,6 +533,10 @@ class Editor(Modelo, Gtk.DrawingArea):
             self._apaga(p)
         elif self.atual:
             if "pts" in self.atual:
+                ult = self.atual["pts"][-1]
+                # Filtra pontos muito proximos (< 1.5 px na tela) para manter traco leve
+                if ((p[0] - ult[0]) * self.zoom) ** 2 + ((p[1] - ult[1]) * self.zoom) ** 2 < 2.25:
+                    return
                 self.atual["pts"].append(p)
             else:
                 self.atual["b"] = p

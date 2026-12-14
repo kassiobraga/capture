@@ -1,8 +1,11 @@
 """Laco de rolagem para a captura rolavel. Sem GTK; cairo e x11 so dentro de funcoes."""
 
+import functools
+
 from .costura import Costura, SemSobreposicao
 
 
+@functools.lru_cache(maxsize=8)
 def _linha_com_cauda(cauda):
     """Cria um tipo de linha que ignora os ultimos `cauda` bytes ao comparar.
 
@@ -12,10 +15,10 @@ def _linha_com_cauda(cauda):
 
     class Linha(bytes):
         def __eq__(self, outra):
-            return bytes.__eq__(self[:-cauda], bytes(outra)[:-cauda])
+            return memoryview(self)[:-cauda] == memoryview(outra)[:-cauda]
 
         def __ne__(self, outra):
-            return not self.__eq__(outra)
+            return memoryview(self)[:-cauda] != memoryview(outra)[:-cauda]
 
         __hash__ = None
 

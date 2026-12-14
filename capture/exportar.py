@@ -1,11 +1,8 @@
 """Gravacao das capturas em PNG, JPEG ou PDF, e PDF com varias imagens (uma por pagina)."""
 import os
+import sys
 
 import cairo
-import gi
-
-gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import GdkPixbuf  # noqa: E402
 
 # Extensao -> nome do formato. A extensao do arquivo escolhido decide o formato.
 FORMATOS = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".pdf": "PDF"}
@@ -47,13 +44,31 @@ def _sem_transparencia(img):
 
 
 def _jpeg(img, caminho, qualidade=QUALIDADE_JPEG):
-    import io
-    dados = io.BytesIO()
-    _sem_transparencia(img).write_to_png(dados)
-    carga = GdkPixbuf.PixbufLoader.new_with_type("png")
-    carga.write(dados.getvalue())
-    carga.close()
-    carga.get_pixbuf().savev(caminho, "jpeg", ["quality"], [str(qualidade)])
+    import gi
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import GdkPixbuf, GLib
+
+    surf = _sem_transparencia(img)
+    surf.flush()
+    w, h = surf.get_width(), surf.get_height()
+    passo = surf.get_stride()
+    buf = memoryview(surf.get_data())
+    if passo == w * 4 and sys.byteorder == "little":
+        rgb = bytearray(w * h * 3)
+        rgb[0::3] = buf[2:h * passo:4]
+        rgb[1::3] = buf[1:h * passo:4]
+        rgb[2::3] = buf[0:h * passo:4]
+        pix = GdkPixbuf.Pixbuf.new_from_bytes(
+            GLib.Bytes.new(bytes(rgb)), GdkPixbuf.Colorspace.RGB, False, 8, w, h, w * 3)
+    else:
+        import io
+        dados = io.BytesIO()
+        surf.write_to_png(dados)
+        carga = GdkPixbuf.PixbufLoader.new_with_type("png")
+        carga.write(dados.getvalue())
+        carga.close()
+        pix = carga.get_pixbuf()
+    pix.savev(caminho, "jpeg", ["quality"], [str(qualidade)])
 
 
 def pdf(imagens, caminho):

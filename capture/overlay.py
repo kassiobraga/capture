@@ -42,7 +42,10 @@ def recortar(img, x, y, w, h, poligono=None):
     if caixa is None:
         return None
     x, y, w, h = caixa
-    out = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+    fmt = cairo.FORMAT_ARGB32 if poligono else img.get_format()
+    if fmt not in (cairo.FORMAT_ARGB32, cairo.FORMAT_RGB24):
+        fmt = cairo.FORMAT_ARGB32
+    out = cairo.ImageSurface(fmt, w, h)
     cr = cairo.Context(out)
     if poligono:
         cr.move_to(poligono[0][0] - x, poligono[0][1] - y)
@@ -111,6 +114,9 @@ def colchetes(cr, x, y, w, h, c=10):
         cr.line_to(cx, cy + dy * c)
 
 
+_FONTE_SELO = Pango.FontDescription("Sans Bold 9")
+
+
 class Sobreposicao(Gtk.Window):
     """Janela em tela cheia de um monitor, com a tela congelada e a selecao."""
 
@@ -123,6 +129,10 @@ class Sobreposicao(Gtk.Window):
         self.ini = self.fim = None
         self.caminho = []
         self.alvo = None
+        self._t_dica = None
+        self._fundo_claro = None
+        self._fundo_escuro = None
+        self._prepara_fundos()
         self.add_css_class("sobre")
 
         self.area = Gtk.DrawingArea(hexpand=True, vexpand=True)
@@ -172,10 +182,39 @@ class Sobreposicao(Gtk.Window):
         self.fullscreen_on_monitor(monitor)
         teste.grava_overlay(self)
 
+    def _prepara_fundos(self):
+        """Pre-renderiza as superficies clara e escurecida do monitor uma unica vez."""
+        img = self.s.img
+        if img is None or self.gw < 1 or self.gh < 1:
+            return
+        pw, ph = max(1, int(round(self.gw * self.esc))), max(1, int(round(self.gh * self.esc)))
+        claro = cairo.ImageSurface(cairo.FORMAT_RGB24, pw, ph)
+        cr = cairo.Context(claro)
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_surface(img, -self.gx * self.esc, -self.gy * self.esc)
+        cr.paint()
+        escuro = cairo.ImageSurface(cairo.FORMAT_RGB24, pw, ph)
+        cr2 = cairo.Context(escuro)
+        cr2.set_operator(cairo.OPERATOR_SOURCE)
+        cr2.set_source_surface(claro, 0, 0)
+        cr2.paint()
+        cr2.set_operator(cairo.OPERATOR_OVER)
+        cr2.set_source_rgba(*FUNDO_ESCURO, 0.45)
+        cr2.paint()
+        self._fundo_claro = claro
+        self._fundo_escuro = escuro
+
+    def liberar(self):
+        if self._t_dica:
+            GLib.source_remove(self._t_dica)
+            self._t_dica = None
+        self._fundo_claro = None
+        self._fundo_escuro = None
+
     def _mostra_dica(self):
         """A dica aparece e some sozinha 2 s depois (continua nao-alvo do ponteiro)."""
         self.dica.remove_css_class("some")
-        if getattr(self, "_t_dica", None):
+        if self._t_dica:
             GLib.source_remove(self._t_dica)
         self._t_dica = GLib.timeout_add(2000, self._some_dica)
 
@@ -232,8 +271,14 @@ class Sobreposicao(Gtk.Window):
     def _mov(self, g, dx, dy):
         if not self.ini:
             return
-        self.fim = (self.ini[0] + dx, self.ini[1] + dy)
-        self.caminho.append(self.fim)
+        p = (self.ini[0] + dx, self.ini[1] + dy)
+        self.fim = p
+        if self.s.modo == "livre" and self.caminho:
+            ult = self.caminho[-1]
+            if (p[0] - ult[0]) ** 2 + (p[1] - ult[1]) ** 2 >= 6.25:  # >= 2.5 px
+                self.caminho.append(p)
+        else:
+            self.caminho.append(p)
         self.area.queue_draw()
 
     def _fim(self, g, dx, dy):
@@ -266,7 +311,18 @@ class Sobreposicao(Gtk.Window):
     def _caixa(self):
         return caixa_selecao(self.s.modo, self.ini, self.fim, self.caminho, self.gw, self.gh)
 
+    def _pinta_fundo(self, cr, surf):
+        cr.save()
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.scale(1 / self.esc, 1 / self.esc)
+        cr.set_source_surface(surf, 0, 0)
+        cr.paint()
+        cr.restore()
+
     def _tela(self, cr):
+        if self._fundo_claro is not None:
+            self._pinta_fundo(cr, self._fundo_claro)
+            return
         cr.save()
         cr.scale(1 / self.esc, 1 / self.esc)
         cr.set_source_surface(self.s.img, -self.gx * self.esc, -self.gy * self.esc)
@@ -274,9 +330,12 @@ class Sobreposicao(Gtk.Window):
         cr.restore()
 
     def _desenha(self, _a, cr, w, h):
-        self._tela(cr)
-        cr.set_source_rgba(*FUNDO_ESCURO, 0.45)
-        cr.paint()
+        if self._fundo_escuro is not None:
+            self._pinta_fundo(cr, self._fundo_escuro)
+        else:
+            self._tela(cr)
+            cr.set_source_rgba(*FUNDO_ESCURO, 0.45)
+            cr.paint()
         modo = self.s.modo
         caixa = None
         if modo == "janela" and self.alvo:
@@ -311,7 +370,7 @@ class Sobreposicao(Gtk.Window):
             cr.stroke()
             txt = "%d × %d" % (round(caixa[2] * self.esc), round(caixa[3] * self.esc))
             lay = PangoCairo.create_layout(cr)
-            lay.set_font_description(Pango.FontDescription("Sans Bold 9"))
+            lay.set_font_description(_FONTE_SELO)
             lay.set_text(txt)
             tw, th = lay.get_pixel_size()
             bx = min(max(4, caixa[0] + caixa[2] - tw - 20), w - tw - 24)
@@ -363,13 +422,33 @@ class Sessao:
             modo = "ret"
         self.app, self.modo, self.pronto = app, modo, pronto
         self.img, self.janelas, self.sobre = None, [], []
+        self._janelas_carregadas = False
         self.encerrada = False
-        GLib.timeout_add(int(280 + atraso * 1000), self._fotografa)
+        ms = int(max(0, atraso) * 1000)
+        if ms > 0:
+            GLib.timeout_add(ms, self._fotografa)
+        else:
+            GLib.idle_add(self._fotografa)
 
     def _area_tela_cheia(self):
-        return (0, 0, self.img.get_width(), self.img.get_height())
+        if self.img is not None:
+            return (0, 0, self.img.get_width(), self.img.get_height())
+        tam = x11.tamanho_da_tela()
+        if tam is not None:
+            return (0, 0, tam[0], tam[1])
+        return None
+
+    def _garante_janelas(self):
+        if not self._janelas_carregadas:
+            self._janelas_carregadas = True
+            self.janelas = listar_janelas()
 
     def _fotografa(self):
+        if self.modo == "tela" and self.apenas_area:
+            area = self._area_tela_cheia()
+            if area is not None:
+                self._termina(area)
+                return False
         try:
             self.img = foto()
         except Exception as e:
@@ -379,7 +458,8 @@ class Sessao:
         if self.modo == "tela":
             self._termina(self._area_tela_cheia() if self.apenas_area else self.img)
             return False
-        self.janelas = listar_janelas()
+        if self.modo == "janela":
+            self._garante_janelas()
         mons = Gdk.Display.get_default().get_monitors()
         for i in range(mons.get_n_items()):
             o = Sobreposicao(self, mons.get_item(i))
@@ -392,12 +472,15 @@ class Sessao:
         if modo == "tela":
             self._termina(self._area_tela_cheia() if self.apenas_area else self.img)
             return
+        if modo == "janela":
+            self._garante_janelas()
         for o in self.sobre:
             o.sincroniza()
 
     def _fecha(self):
         sobre, self.sobre = self.sobre, []
         for o in sobre:
+            o.liberar()
             o.destroy()
 
     def _termina(self, resultado, erro=None):
@@ -406,6 +489,7 @@ class Sessao:
             return
         self.encerrada = True
         self._fecha()
+        self.img = None
         if erro:
             self.pronto(None, erro)
         else:

@@ -117,11 +117,12 @@ rm -rf "$DESTINO/capture"
 mkdir -p "$DESTINO"
 cp -R "$AQUI/capture" "$DESTINO/capture"
 find "$DESTINO/capture" -name __pycache__ -type d -prune -exec rm -rf {} +
+python3 -m compileall -q --invalidation-mode=checked-hash "$DESTINO/capture"
 
 cat > "$LANCADOR" <<EOT
 #!/bin/sh
 $MARCA_LANCADOR
-PYTHONPATH="$DESTINO\${PYTHONPATH:+:\$PYTHONPATH}" exec python3 -m capture "\$@"
+PYTHONPATH="$DESTINO\${PYTHONPATH:+:\$PYTHONPATH}" exec python3 -sP -m capture "\$@"
 EOT
 chmod 755 "$LANCADOR"
 

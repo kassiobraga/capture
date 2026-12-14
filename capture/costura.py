@@ -28,7 +28,7 @@ def linhas_fixas(a, b):
     return (topo, base)
 
 
-def _busca_candidatos(a, b, inicio_a, fim_a, inicio_b, fim_b, minimo, tolerancia):
+def _busca_candidatos(a, b, inicio_a, fim_a, inicio_b, fim_b, minimo, tolerancia, apenas_primeiro=False):
     """Busca todos os deslocamentos validos na faixa indicada dos quadros.
 
     Retorna lista de inteiros d tal que b[inicio_b..fim_b] bate com
@@ -58,6 +58,8 @@ def _busca_candidatos(a, b, inicio_a, fim_a, inicio_b, fim_b, minimo, tolerancia
                     break
         if valido:
             candidatos.append(d)
+            if apenas_primeiro:
+                return candidatos
     return candidatos
 
 
@@ -93,8 +95,9 @@ def deslocamento(a, b, esperado=None, minimo=8, tolerancia=0.0):
     if diferentes <= permitidas:
         return 0
 
+    so_primeiro = esperado is None
     # Primeira tentativa: quadro inteiro
-    candidatos = _busca_candidatos(a, b, 0, na, 0, nb, minimo, tolerancia)
+    candidatos = _busca_candidatos(a, b, 0, na, 0, nb, minimo, tolerancia, apenas_primeiro=so_primeiro)
 
     # Segunda tentativa: sem partes fixas
     if not candidatos:
@@ -103,7 +106,7 @@ def deslocamento(a, b, esperado=None, minimo=8, tolerancia=0.0):
             fim_a = na - base
             fim_b = nb - base
             candidatos = _busca_candidatos(
-                a, b, topo, fim_a, topo, fim_b, minimo, tolerancia
+                a, b, topo, fim_a, topo, fim_b, minimo, tolerancia, apenas_primeiro=so_primeiro
             )
 
     if not candidatos:
